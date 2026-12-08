@@ -57,6 +57,76 @@
     v.play().catch(function () {});
   }
   function stop(v) { v.pause(); }
+  // Two clips that show the same moments (prediction and ground truth) run as one. Each is first fetched whole into
+  // memory, so neither waits on the network once it runs; nothing moves until both can play; both leave frame 0 in
+  // the same tick; the pair loops together; and the second follows the first's clock.
+  function pair(a, b) {
+    var wanted = false, running = false, loaded = false, loading = null;
+    var SLIP = 0.06; // seconds; half a frame of the 8 fps clips
+    function whole(v) {
+      return fetch(v.currentSrc || v.src)
+        .then(function (r) {
+          if (!r.ok) throw new Error(String(r.status));
+          return r.blob();
+        })
+        .then(function (blob) { v.src = URL.createObjectURL(blob); })
+        .catch(function () {}); // a page opened from disk, or a failed request, keeps the clip's address
+    }
+    function load() {
+      if (!loading) loading = Promise.all([whole(a), whole(b)]).then(function () { loaded = true; });
+      return loading;
+    }
+    function rewind() {
+      [a, b].forEach(function (v) { v.currentTime = 0; });
+      [a, b].forEach(function (v) { v.play().catch(function () {}); });
+    }
+    function launch() {
+      if (!wanted || running || !loaded || a.readyState < 3 || b.readyState < 3) return;
+      running = true;
+      rewind();
+    }
+    function prepare() {
+      if (!wanted || running) return;
+      [a, b].forEach(function (v) {
+        v.preload = "auto";
+        if (v.readyState < 3) v.play().catch(function () {}); // some browsers load a clip only once it is played
+      });
+      launch();
+    }
+    [a, b].forEach(function (v) {
+      v.loop = false; // a clip that loops by itself restarts on its own clock
+      ["canplay", "playing"].forEach(function (name) {
+        v.addEventListener(name, function () {
+          if (!wanted || running || !loaded) return;
+          v.pause(); // the first clip to be ready waits for the other
+          launch();
+        });
+      });
+      v.addEventListener("ended", function () { if (running && v.ended) rewind(); });
+    });
+    a.addEventListener("timeupdate", function () {
+      if (!running || a.seeking || b.seeking || a.ended || b.ended) return;
+      if (Math.abs(a.currentTime - b.currentTime) > SLIP) b.currentTime = a.currentTime;
+      if (b.paused && !a.paused) b.play().catch(function () {});
+    });
+    return {
+      load: function () { if (!still) load(); },
+      start: function () {
+        if (still) return;
+        wanted = true;
+        running = false;
+        a.pause();
+        b.pause();
+        load().then(prepare);
+      },
+      stop: function () {
+        wanted = false;
+        running = false;
+        a.pause();
+        b.pause();
+      },
+    };
+  }
   function sym(letter, sub) { return '<i class="rc-math">' + letter + "</i><sub>" + sub + "</sub>"; }
   function thick(L) { // the film's thick arrow, L stage px long and 44 across
     return '<svg viewBox="0 0 ' + L + ' 44" aria-hidden="true"><path class="shaft" d="M7 22H' + (L - 28) + '" /><path class="head" d="M' +
@@ -215,6 +285,7 @@
   var gtVideo = video("gt.mp4", "gt.jpg");
   gt.appendChild(gtVideo);
   place(gt, GT);
+  var outcome = pair(predVideo, gtVideo);
 
   var flyer = el("rc-media rc-flyer", '<img src="' + DIR + 'query.jpg" alt="" width="640" height="480">');
 
@@ -300,8 +371,7 @@
 
     // predict: the arrows, the world model and the prediction arrive in turn
     [arrowIn, globe, globeLabel, arrowOut, predLabel, gtLabel, placeholder, pred, gt].forEach(function (e) { show(e, false); });
-    stop(predVideo);
-    stop(gtVideo);
+    outcome.stop();
 
     if (p === 1) {
       data.picks.forEach(function (pk, n) {
@@ -311,6 +381,7 @@
       });
     }
     if (p === 3) {
+      outcome.load(); // the clips arrive while the step's own motion runs
       later(700, function () { show(predLabel, true); show(placeholder, true); });
       later(1300, function () { show(arrowIn, true); });
       later(1700, function () { show(globe, true); show(globeLabel, true); });
@@ -320,8 +391,7 @@
         show(pred, true);
         show(gt, true);
         show(gtLabel, true);
-        play(predVideo, true);
-        play(gtVideo, true);
+        outcome.start();
       });
     }
     if (p === 4) {
